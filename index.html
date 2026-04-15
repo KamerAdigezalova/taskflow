@@ -208,7 +208,11 @@ function TaskCard({ task, tasks, groups, onEdit, onDelete, onStatusChange, onCla
   const handleCal = async () => {
     if (!gAuthed) { onAuthNeeded(); return; }
     setCalBusy(true);
-    try { await addToGoogleCalendar(task); onFlash("📅 Добавлено в Google Календарь!"); }
+    try {
+      await addToGoogleCalendar(task);
+      onDelete(task.id);
+      onFlash("📅 Добавлено в календарь и удалено из списка");
+    }
     catch (e) { if (e.message === "not_authed") onAuthNeeded(); else onFlash("⚠️ Ошибка добавления в календарь"); }
     setCalBusy(false);
   };
@@ -308,7 +312,76 @@ function TagView(p) {
   );
 }
 
-// ── Groups View ───────────────────────────────────────────────────────────────
+// ── Group Block ───────────────────────────────────────────────────────────────
+function GroupBlock({ g, grouped, notGrouped, p, onDelete }) {
+  const [showPicker, setShowPicker] = React.useState(false);
+
+  const addTaskToGroup = async (task) => {
+    const newGroupIds = [...new Set([...(task.groupIds || []), g.id])];
+    const updated = { ...task, groupIds: newGroupIds };
+    p.onUpdateTask(updated);
+    await dbUpsertTask(updated);
+  };
+
+  const removeTaskFromGroup = async (task) => {
+    const updated = { ...task, groupIds: (task.groupIds || []).filter(id => id !== g.id) };
+    p.onUpdateTask(updated);
+    await dbUpsertTask(updated);
+  };
+
+  return (
+    <div style={{ marginBottom: 20, background: C.surface, border: "1px solid " + C.border, borderRadius: 16, padding: 16 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 12 }}>
+        <div>
+          <div style={{ color: C.text, fontWeight: 700, fontSize: 15 }}>{g.name}</div>
+          {g.description && <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>{g.description}</div>}
+          <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>{grouped.length} задач</div>
+        </div>
+        <button onClick={onDelete} style={{ background: "none", border: "none", cursor: "pointer", color: C.muted, fontSize: 18, padding: "4px 8px", opacity: 0.5 }}>🗑</button>
+      </div>
+
+      {grouped.length === 0 && (
+        <div style={{ color: C.muted, fontSize: 13, padding: "8px 0 12px", fontStyle: "italic" }}>
+          Нет задач — добавь вручную ниже или нажми ✦ на задаче
+        </div>
+      )}
+
+      {grouped.map(t => (
+        <div key={t.id} style={{ position: "relative", marginBottom: 4 }}>
+          <TaskCard task={t} {...cardProps(p)} />
+          <button onClick={() => removeTaskFromGroup(t)} title="Убрать из группы"
+            style={{ position: "absolute", top: 8, right: 8, background: C.bg, border: "1px solid " + C.border, borderRadius: 6, cursor: "pointer", color: C.muted, fontSize: 11, padding: "3px 8px", zIndex: 2 }}>
+            убрать
+          </button>
+        </div>
+      ))}
+
+      <button onClick={() => setShowPicker(!showPicker)}
+        style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "1px dashed " + C.border, borderRadius: 10, cursor: "pointer", color: C.muted, fontSize: 13, padding: "9px 14px", width: "100%", marginTop: 8, justifyContent: "center" }}>
+        {showPicker ? "Скрыть список" : "+ Добавить задачу в группу"}
+      </button>
+
+      {showPicker && (
+        <div style={{ marginTop: 8, background: C.bg, border: "1px solid " + C.border, borderRadius: 12, overflow: "hidden", maxHeight: 300, overflowY: "auto" }}>
+          {notGrouped.length === 0
+            ? <div style={{ padding: "14px 16px", color: C.muted, fontSize: 13 }}>Все задачи уже в этой группе</div>
+            : notGrouped.map(t => (
+              <div key={t.id} onClick={() => { addTaskToGroup(t); setShowPicker(false); p.onFlash("✓ Задача добавлена в группу"); }}
+                style={{ padding: "12px 16px", cursor: "pointer", borderBottom: "1px solid " + C.border, display: "flex", alignItems: "center", gap: 10 }}
+                onMouseEnter={e => e.currentTarget.style.background = C.surface}
+                onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                <span style={{ fontSize: 13, color: C.text, flex: 1 }}>{t.title}</span>
+                <span style={{ fontSize: 11, color: C.muted }}>{t.category === "work" ? "работа" : "личное"}</span>
+              </div>
+            ))
+          }
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Groups View ───────────────────────────────────────────────────────────────────
 function GroupsView(p) {
   const [showAdd, setShowAdd] = useState(false);
   const [addMode, setAddMode] = useState("manual"); // manual | ai
@@ -342,10 +415,12 @@ function GroupsView(p) {
 
   const handleDeleteGroup = async (id) => {
     const newGroups = p.groups.filter(g => g.id !== id);
-    const updatedTasks = p.tasks.map(t => ({ ...t, groupIds: (t.groupIds || []).filter(gid => gid !== id) }));
+    const tasksToUpdate = p.tasks.filter(t => (t.groupIds || []).includes(id));
+    const updated = tasksToUpdate.map(t => ({ ...t, groupIds: t.groupIds.filter(gid => gid !== id) }));
     p.onSetGroups(newGroups);
     await dbSaveGroups(newGroups);
-    await Promise.all(updatedTasks.filter(t => JSON.stringify(t) !== JSON.stringify(p.tasks.find(x => x.id === t.id))).map(dbUpsertTask));
+    updated.forEach(t => p.onUpdateTask(t));
+    await Promise.all(updated.map(dbUpsertTask));
     p.onFlash("Группа удалена");
   };
 
@@ -401,21 +476,8 @@ function GroupsView(p) {
 
       {p.groups.map(g => {
         const grouped = p.tasks.filter(t => (t.groupIds || []).includes(g.id));
-        return (
-          <div key={g.id} style={{ marginBottom: 28 }}>
-            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 10 }}>
-              <div>
-                <div style={{ color: C.text, fontWeight: 700, fontSize: 15 }}>{g.name}</div>
-                {g.description && <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>{g.description}</div>}
-                <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>{grouped.length} задач</div>
-              </div>
-              <button onClick={() => handleDeleteGroup(g.id)} style={{ background: "none", border: "none", cursor: "pointer", color: C.muted, fontSize: 18, padding: "4px 8px", opacity: 0.5 }}>🗑</button>
-            </div>
-            {grouped.length === 0
-              ? <div style={{ color: C.muted, fontSize: 13, padding: "10px 0", fontStyle: "italic" }}>Нет задач — нажми ✦ на задаче чтобы классифицировать</div>
-              : grouped.map(t => <TaskCard key={t.id} task={t} {...cardProps(p)} />)}
-          </div>
-        );
+        const notGrouped = p.tasks.filter(t => !(t.groupIds || []).includes(g.id));
+        return <GroupBlock key={g.id} g={g} grouped={grouped} notGrouped={notGrouped} p={p} onDelete={() => handleDeleteGroup(g.id)} />;
       })}
     </div>
   );
@@ -595,7 +657,10 @@ function App() {
 
   const total = tasks.length, done = tasks.filter(t => t.status === "done").length;
 
-  const sharedProps = { tasks, groups, onEdit: setEditTask, onDelete: handleDelete, onStatusChange: handleStatus, onClassify: handleClassify, gAuthed, onAuthNeeded: handleGoogleAuth, onFlash: flash };
+    const handleUpdateTask = (updated) => {
+    setTasks(p => p.map(t => t.id === updated.id ? updated : t));
+  };
+  const sharedProps = { tasks, groups, onEdit: setEditTask, onDelete: handleDelete, onStatusChange: handleStatus, onClassify: handleClassify, onUpdateTask: handleUpdateTask, gAuthed, onAuthNeeded: handleGoogleAuth, onFlash: flash };
 
   return (
     <div style={{ minHeight: "100vh", background: C.bg, color: C.text }}>
