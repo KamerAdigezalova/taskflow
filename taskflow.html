@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TaskFlow ✦</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d0d0f; font-family: 'DM Sans', system-ui, sans-serif; }
+  input, select, button { font-family: inherit; }
+  input[type=date]::-webkit-calendar-picker-indicator { filter: invert(.5); }
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #2a2a35; border-radius: 3px; }
+  select option { background: #16161a; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ── Config ────────────────────────────────────────────────────────────────────
+const SUPABASE_URL = "https://icdjtbffltyehokhtdkn.supabase.co";
+const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImljZGp0YmZmbHR5ZWhva2h0ZGtuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYwODk0ODYsImV4cCI6MjA5MTY2NTQ4Nn0.3zfhw8inXGln1sm7ePAf8SJ-NkNOwaWP0Dsx_vq9Hgo";
+const H = { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` };
+
+const GOOGLE_CLIENT_ID = "430707703538-tkiljcjvusuug8vrsqj8vrk0ci6q8dno.apps.googleusercontent.com";
+const GOOGLE_SCOPES = "https://www.googleapis.com/auth/calendar.events";
+
+// ── Supabase ──────────────────────────────────────────────────────────────────
+async function dbLoadTasks() {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/tasks?select=id,data`, { headers: H });
+  if (!r.ok) throw new Error("fail");
+  return (await r.json()).map(x => ({ id: x.id, ...x.data }));
+}
+async function dbLoadGroups() {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/groups?select=data&order=id.asc&limit=1`, { headers: H });
+  if (!r.ok) return [];
+  const rows = await r.json();
+  return rows[0]?.data || [];
+}
+async function dbUpsertTask(task) {
+  const { id, ...data } = task;
+  await fetch(`${SUPABASE_URL}/rest/v1/tasks`, {
+    method: "POST", headers: { ...H, "Prefer": "resolution=merge-duplicates" },
+    body: JSON.stringify({ id, data }),
+  });
+}
+async function dbDeleteTask(id) {
+  await fetch(`${SUPABASE_URL}/rest/v1/tasks?id=eq.${id}`, { method: "DELETE", headers: H });
+}
+async function dbSaveGroups(groups) {
+  await fetch(`${SUPABASE_URL}/rest/v1/groups?id=gte.0`, { method: "DELETE", headers: { ...H, "Prefer": "return=minimal" } });
+  if (groups.length > 0) await fetch(`${SUPABASE_URL}/rest/v1/groups`, {
+    method: "POST", headers: { ...H, "Prefer": "return=minimal" },
+    body: JSON.stringify({ data: groups }),
+  });
+}
+
+// ── Google Calendar ───────────────────────────────────────────────────────────
+let gAccessToken = null;
+
+function initGoogleAuth(onSuccess) {
+  const client = google.accounts.oauth2.initTokenClient({
+    client_id: GOOGLE_CLIENT_ID,
+    scope: GOOGLE_SCOPES,
+    callback: (resp) => {
+      if (resp.access_token) {
+        gAccessToken = resp.access_token;
+        onSuccess();
+      }
+    },
+  });
+  return client;
+}
+
+async function addToGoogleCalendar(task) {
+  if (!gAccessToken) throw new Error("not_authed");
+  const date = task.dueDate || new Date().toISOString().slice(0, 10);
+  const event = {
+    summary: task.title,
+    description: `Категория: ${task.category === "work" ? "Работа" : "Личное"}\nТеги: ${task.tags.join(", ") || "—"}\nПриоритет: ${task.priority}`,
+    start: { date },
+    end: { date },
+  };
+  const r = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events", {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${gAccessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(event),
+  });
+  if (!r.ok) {
+    const err = await r.json();
+    if (err.error?.code === 401) { gAccessToken = null; throw new Error("not_authed"); }
+    throw new Error("calendar_error");
+  }
+  return await r.json();
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+const uid = () => Math.random().toString(36).slice(2, 9);
+const today = () => new Date().toISOString().slice(0, 10);
+const CLAUDE_MODEL = "claude-sonnet-4-20250514";
+
+const C = {
+  bg: "#0d0d0f", surface: "#16161a", border: "#2a2a35", borderHover: "#3a3a4a",
+  text: "#e8e8f0", muted: "#6b6b80",
+  accent: "#7c6af7", accentLight: "#a89ef9", accentDim: "#7c6af720",
+  green: "#4ade80", amber: "#fbbf24", red: "#f87171",
+  work: "#7c6af7", personal: "#34d399",
+  gcal: "#4285F4",
+};
+const STATUS_COLS = ["todo", "inprogress", "done"];
+const STATUS_LABEL = { todo: "To Do", inprogress: "In Progress", done: "Done" };
+const STATUS_COLOR = { todo: C.muted, inprogress: C.amber, done: C.green };
+
+async function callClaude(system, content) {
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 1000, system, messages: [{ role: "user", content }] }),
+  });
+  const d = await r.json();
+  return d.content?.map(b => b.text || "").join("") || "";
+}
+async function parseTask(text, tasks) {
+  const sys = `Parse task, return ONLY JSON no markdown: {"title":"...","category":"work|personal","tags":[],"parentId":null,"status":"todo","priority":"medium|high|low","dueDate":null}. Today:${today()}. Known tags:${[...new Set(tasks.flatMap(t => t.tags))].join(",") || "none"}`;
+  try { return JSON.parse((await callClaude(sys, text)).replace(/\`\`\`json|\`\`\`/g, "").trim()); }
+  catch { return { title: text, category: "personal", tags: [], parentId: null, status: "todo", priority: "medium", dueDate: null }; }
+}
+async function suggestGroups(tasks) {
+  if (tasks.length < 2) return [];
+  const sys = `Suggest 2-4 smart task groups, return ONLY JSON array: [{"name":"...","description":"...","filter":{"tags":[],"category":null,"status":null}}]`;
+  try { return JSON.parse((await callClaude(sys, JSON.stringify(tasks.map(t => ({ title: t.title, tags: t.tags, category: t.category, status: t.status }))))).replace(/\`\`\`json|\`\`\`/g, "").trim()); }
+  catch { return []; }
+}
+
+// ── UI atoms ──────────────────────────────────────────────────────────────────
+const inputSt = { width: "100%", background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8, padding: "9px 12px", color: C.text, fontSize: 14, outline: "none", boxSizing: "border-box", fontFamily: "inherit" };
+const primBtn = { background: C.accent, color: "#fff", border: "none", borderRadius: 10, padding: "10px 20px", fontWeight: 700, fontSize: 14, cursor: "pointer" };
+const ghostBtn = { background: "transparent", color: C.muted, border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 20px", fontWeight: 600, fontSize: 14, cursor: "pointer" };
+
+function Tag({ label, color = C.accentDim, textColor = C.accentLight, onRemove }) {
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 8px", borderRadius: 20, background: color, color: textColor, fontSize: 11, fontWeight: 600, letterSpacing: "0.04em", textTransform: "uppercase" }}>
+      {label}{onRemove && <button onClick={onRemove} style={{ background: "none", border: "none", cursor: "pointer", color: textColor, padding: 0, fontSize: 12, opacity: 0.7 }}>×</button>}
+    </span>
+  );
+}
+
+function Ring({ value, size = 40, stroke = 3 }) {
+  const r = (size - stroke) / 2, circ = 2 * Math.PI * r;
+  return (
+    <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+      <circle cx={size/2} cy={size/2} r={r} fill="none" stroke={C.border} strokeWidth={stroke} />
+      <circle cx={size/2} cy={size/2} r={r} fill="none" stroke={C.accent} strokeWidth={stroke}
+        strokeDasharray={`${circ*value} ${circ}`} strokeLinecap="round" style={{ transition: "stroke-dasharray 0.5s" }} />
+    </svg>
+  );
+}
+
+// ── Help Modal ────────────────────────────────────────────────────────────────
+function HelpModal({ onClose }) {
+  const sections = [
+    { icon: "✍️", title: "Как добавить задачу", text: "Напиши задачу в поле внизу и нажми «Добавить». Пиши свободным текстом — Claude сам разберёт категорию, теги, дату и приоритет.", examples: ["Встреча с клиентом в пятницу в 15:00", "Купить продукты до воскресенья", "Срочно: отправить отчёт боссу"] },
+    { icon: "📋", title: "5 видов отображения", items: [
+      { name: "Канбан", desc: "Три колонки: To Do / In Progress / Done. Кружок слева от задачи — отметить выполненной." },
+      { name: "Иерархия", desc: "Задачи с подзадачами. Привязать подзадачу можно через ✏️ → «Родительская задача»." },
+      { name: "По тегам", desc: "Все задачи сгруппированы по тегам, которые Claude назначил автоматически." },
+      { name: "Группы", desc: "Нажми «🤖 Создать группы» — Claude проанализирует задачи и создаст умные категории." },
+      { name: "Прогресс", desc: "Статистика: сколько выполнено, по категориям и тегам." },
+    ]},
+    { icon: "📅", title: "Google Calendar", text: "Нажми кнопку «Подключить Google» вверху. После входа у каждой задачи появится кнопка 📅 — она добавит задачу в твой Google Календарь на нужную дату. Если у задачи нет даты, событие создастся на сегодня." },
+    { icon: "✏️", title: "Редактирование", text: "Нажми ✏️ на задаче. Там можно изменить название, категорию, статус, приоритет, срок, теги и привязать к родительской задаче." },
+    { icon: "☁️", title: "Синхронизация", text: "Все данные сохраняются в облако автоматически. Открой файл на любом устройстве — задачи будут там." },
+  ];
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000c", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 200, padding: 20 }} onClick={e => e.target === e.currentTarget && onClose()}>
+      <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 20, padding: 32, width: 580, maxWidth: "100%", maxHeight: "85vh", overflowY: "auto" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+          <div style={{ fontWeight: 800, fontSize: 18, color: C.text }}>Как пользоваться TaskFlow</div>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: C.muted, fontSize: 22, cursor: "pointer" }}>×</button>
+        </div>
+        {sections.map((s, i) => (
+          <div key={i} style={{ marginBottom: 24, paddingBottom: 24, borderBottom: i < sections.length - 1 ? `1px solid ${C.border}` : "none" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+              <span style={{ fontSize: 20 }}>{s.icon}</span>
+              <span style={{ color: C.text, fontWeight: 700, fontSize: 15 }}>{s.title}</span>
+            </div>
+            {s.text && <p style={{ color: C.muted, fontSize: 13, lineHeight: 1.6 }}>{s.text}</p>}
+            {s.examples && <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>{s.examples.map((ex, j) => <div key={j} style={{ background: C.accentDim, border: `1px solid ${C.accent}30`, borderRadius: 8, padding: "7px 12px", color: C.accentLight, fontSize: 13, fontStyle: "italic" }}>«{ex}»</div>)}</div>}
+            {s.items && <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>{s.items.map((item, j) => <div key={j} style={{ display: "flex", gap: 10 }}><span style={{ color: C.accent, fontWeight: 700, fontSize: 13, minWidth: 80, flexShrink: 0 }}>{item.name}</span><span style={{ color: C.muted, fontSize: 13, lineHeight: 1.5 }}>{item.desc}</span></div>)}</div>}
+          </div>
+        ))}
+        <button onClick={onClose} style={{ ...primBtn, width: "100%" }}>Понятно, начать!</button>
+      </div>
+    </div>
+  );
+}
+
+// ── Calendar Button ───────────────────────────────────────────────────────────
+function CalendarBtn({ task, gAuthed, onAuthNeeded, onFlash }) {
+  const [busy, setBusy] = useState(false);
+  const handle = async () => {
+    if (!gAuthed) { onAuthNeeded(); return; }
+    setBusy(true);
+    try {
+      await addToGoogleCalendar(task);
+      onFlash("📅 Добавлено в Google Календарь!");
+    } catch (e) {
+      if (e.message === "not_authed") { onAuthNeeded(); }
+      else onFlash("⚠️ Ошибка добавления в календарь");
+    }
+    setBusy(false);
+  };
+  return (
+    <button onClick={handle} disabled={busy} title="Добавить в Google Календарь" style={{ background: "none", border: "none", cursor: busy ? "default" : "pointer", padding: "4px 6px", fontSize: 13, opacity: busy ? 0.3 : 0.55, transition: "opacity .15s" }}>
+      {busy ? "⏳" : "📅"}
+    </button>
+  );
+}
+
+// ── TaskCard ──────────────────────────────────────────────────────────────────
+function TaskCard({ task, tasks, onEdit, onDelete, onStatusChange, gAuthed, onAuthNeeded, onFlash, depth = 0 }) {
+  const ch = tasks.filter(t => t.parentId === task.id);
+  const doneCh = ch.filter(t => t.status === "done").length;
+  const prog = ch.length ? doneCh / ch.length : task.status === "done" ? 1 : 0;
+  return (
+    <div style={{ marginLeft: depth * 20, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: "12px 16px", marginBottom: 8, transition: "border-color .2s,box-shadow .2s" }}
+      onMouseEnter={e => { e.currentTarget.style.borderColor = C.borderHover; e.currentTarget.style.boxShadow = "0 4px 20px #0006"; }}
+      onMouseLeave={e => { e.currentTarget.style.borderColor = C.border; e.currentTarget.style.boxShadow = "none"; }}>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+        <button onClick={() => onStatusChange(task.id, task.status === "done" ? "todo" : "done")} title="Отметить выполненной" style={{ width: 18, height: 18, borderRadius: "50%", border: "2px solid", borderColor: task.status === "done" ? C.green : C.border, background: task.status === "done" ? C.green : "transparent", cursor: "pointer", flexShrink: 0, marginTop: 2, display: "flex", alignItems: "center", justifyContent: "center" }}>
+          {task.status === "done" && <span style={{ color: "#000", fontSize: 10, fontWeight: 900 }}>✓</span>}
+        </button>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ color: task.status === "done" ? C.muted : C.text, textDecoration: task.status === "done" ? "line-through" : "none", fontSize: 14, fontWeight: 500, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {task.title}{task.priority === "high" && <span style={{ color: C.red, fontSize: 10 }}>●</span>}
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <Tag label={task.category === "work" ? "работа" : "личное"} color={task.category === "work" ? "#7c6af720" : "#34d39920"} textColor={task.category === "work" ? C.work : C.personal} />
+            {task.tags.map(t => <Tag key={t} label={t} />)}
+            {task.dueDate && <span style={{ fontSize: 11, color: C.muted }}>📅 {task.dueDate}</span>}
+            {ch.length > 0 && <span style={{ fontSize: 11, color: C.muted }}>{doneCh}/{ch.length} подзадач</span>}
+          </div>
+        </div>
+        {ch.length > 0 && <div style={{ position: "relative", flexShrink: 0 }}><Ring value={prog} /><span style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: C.muted }}>{Math.round(prog*100)}%</span></div>}
+        <div style={{ display: "flex", gap: 2, flexShrink: 0, alignItems: "center" }}>
+          <CalendarBtn task={task} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />
+          <button onClick={() => onEdit(task)} title="Редактировать" style={{ background: "none", border: "none", cursor: "pointer", padding: "4px 6px", fontSize: 13, opacity: 0.5 }}>✏️</button>
+          <button onClick={() => onDelete(task.id)} title="Удалить" style={{ background: "none", border: "none", cursor: "pointer", padding: "4px 6px", fontSize: 13, opacity: 0.5 }}>🗑</button>
+        </div>
+      </div>
+      {ch.map(c => <TaskCard key={c.id} task={c} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} depth={1} />)}
+    </div>
+  );
+}
+
+const Empty = () => <div style={{ textAlign: "center", color: C.muted, padding: "60px 0" }}><div style={{ fontSize: 36, marginBottom: 12 }}>✦</div><div>Задач пока нет</div><div style={{ fontSize: 13, marginTop: 6 }}>Напиши задачу в поле выше и нажми «Добавить»</div></div>;
+
+// ── Views ─────────────────────────────────────────────────────────────────────
+function KanbanView({ tasks, onEdit, onDelete, onStatusChange, gAuthed, onAuthNeeded, onFlash }) {
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 16 }}>
+      {STATUS_COLS.map(col => {
+        const ct = tasks.filter(t => t.status === col && !t.parentId);
+        return (
+          <div key={col}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, paddingBottom: 10, borderBottom: `2px solid ${STATUS_COLOR[col]}30` }}>
+              <span style={{ width: 8, height: 8, borderRadius: "50%", background: STATUS_COLOR[col], display: "inline-block" }} />
+              <span style={{ color: STATUS_COLOR[col], fontWeight: 700, fontSize: 12, letterSpacing: "0.08em", textTransform: "uppercase" }}>{STATUS_LABEL[col]}</span>
+              <span style={{ marginLeft: "auto", background: C.border, color: C.muted, fontSize: 11, padding: "2px 7px", borderRadius: 10 }}>{ct.length}</span>
+            </div>
+            {ct.length === 0 ? <div style={{ textAlign: "center", color: C.muted, fontSize: 13, padding: "24px 0", border: `1px dashed ${C.border}`, borderRadius: 10 }}>Пусто</div>
+              : ct.map(t => <TaskCard key={t.id} task={t} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function HierarchyView({ tasks, onEdit, onDelete, onStatusChange, gAuthed, onAuthNeeded, onFlash }) {
+  const roots = tasks.filter(t => !t.parentId);
+  return <div>{roots.length === 0 ? <Empty /> : roots.map(t => <TaskCard key={t.id} task={t} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />)}</div>;
+}
+
+function TagView({ tasks, onEdit, onDelete, onStatusChange, gAuthed, onAuthNeeded, onFlash }) {
+  const tags = [...new Set(tasks.flatMap(t => t.tags))];
+  const untagged = tasks.filter(t => t.tags.length === 0);
+  return (
+    <div>
+      {tasks.length === 0 && <Empty />}
+      {tags.map(tag => (
+        <div key={tag} style={{ marginBottom: 24 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+            <span style={{ color: C.accentLight, fontWeight: 700, fontSize: 13 }}>#{tag}</span>
+            <span style={{ color: C.muted, fontSize: 12 }}>{tasks.filter(t => t.tags.includes(tag)).length} задач</span>
+          </div>
+          {tasks.filter(t => t.tags.includes(tag)).map(t => <TaskCard key={t.id} task={t} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />)}
+        </div>
+      ))}
+      {untagged.length > 0 && <div><div style={{ color: C.muted, fontWeight: 700, fontSize: 13, marginBottom: 10 }}>Без тега</div>{untagged.map(t => <TaskCard key={t.id} task={t} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />)}</div>}
+    </div>
+  );
+}
+
+function GroupView({ tasks, groups, onEdit, onDelete, onStatusChange, gAuthed, onAuthNeeded, onFlash }) {
+  if (!groups.length) return <div style={{ textAlign: "center", color: C.muted, padding: "60px 0" }}><div style={{ fontSize: 32, marginBottom: 12 }}>🤖</div><div style={{ fontSize: 15, marginBottom: 6 }}>Умные группы не созданы</div><div style={{ fontSize: 13 }}>Добавь несколько задач и нажми «🤖 Создать группы»</div></div>;
+  return (
+    <div>
+      {groups.map((g, i) => {
+        const ft = tasks.filter(t => {
+          if (g.filter.category && t.category !== g.filter.category) return false;
+          if (g.filter.status && t.status !== g.filter.status) return false;
+          if (g.filter.tags && g.filter.tags.length && !g.filter.tags.some(tag => t.tags.includes(tag))) return false;
+          return true;
+        });
+        return (
+          <div key={i} style={{ marginBottom: 28 }}>
+            <div style={{ marginBottom: 10 }}><div style={{ color: C.text, fontWeight: 700, fontSize: 15 }}>{g.name}</div><div style={{ color: C.muted, fontSize: 12 }}>{g.description}</div></div>
+            {ft.length === 0 ? <div style={{ color: C.muted, fontSize: 13, padding: "12px 0" }}>Нет задач</div> : ft.map(t => <TaskCard key={t.id} task={t} tasks={tasks} onEdit={onEdit} onDelete={onDelete} onStatusChange={onStatusChange} gAuthed={gAuthed} onAuthNeeded={onAuthNeeded} onFlash={onFlash} />)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ProgressView({ tasks }) {
+  const total = tasks.length, done = tasks.filter(t => t.status === "done").length, prog = tasks.filter(t => t.status === "inprogress").length;
+  const cats = [{ label: "Рабочие", arr: tasks.filter(t => t.category === "work"), color: C.work }, { label: "Личные", arr: tasks.filter(t => t.category === "personal"), color: C.personal }];
+  const allTags = [...new Set(tasks.flatMap(t => t.tags))];
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+      {[{ label: "Всего задач", value: total, sub: "в системе", color: C.accent }, { label: "Выполнено", value: done, sub: `${total ? Math.round(done/total*100) : 0}% от всех`, color: C.green }, { label: "В процессе", value: prog, sub: "активных", color: C.amber }, { label: "Осталось", value: total-done-prog, sub: "ещё не начато", color: C.muted }].map(s => (
+        <div key={s.label} style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 16, padding: 20 }}>
+          <div style={{ color: C.muted, fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 8 }}>{s.label}</div>
+          <div style={{ color: s.color, fontSize: 36, fontWeight: 800, lineHeight: 1 }}>{s.value}</div>
+          <div style={{ color: C.muted, fontSize: 12, marginTop: 6 }}>{s.sub}</div>
+        </div>
+      ))}
+      <div style={{ gridColumn: "1/-1", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 16, padding: 20 }}>
+        <div style={{ color: C.muted, fontSize: 12, marginBottom: 16, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase" }}>По категориям</div>
+        {cats.map(cat => { const p = cat.arr.length ? cat.arr.filter(t => t.status === "done").length / cat.arr.length : 0; return (
+          <div key={cat.label} style={{ marginBottom: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}><span style={{ color: C.text, fontSize: 13 }}>{cat.label}</span><span style={{ color: C.muted, fontSize: 12 }}>{cat.arr.filter(t => t.status === "done").length}/{cat.arr.length}</span></div>
+            <div style={{ height: 6, background: C.border, borderRadius: 6, overflow: "hidden" }}><div style={{ height: "100%", width: `${p*100}%`, background: cat.color, borderRadius: 6, transition: "width .5s" }} /></div>
+          </div>
+        ); })}
+      </div>
+      {allTags.length > 0 && (
+        <div style={{ gridColumn: "1/-1", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 16, padding: 20 }}>
+          <div style={{ color: C.muted, fontSize: 12, marginBottom: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase" }}>По тегам</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {allTags.map(tag => { const tg = tasks.filter(t => t.tags.includes(tag)); return (
+              <div key={tag} style={{ background: C.accentDim, border: `1px solid ${C.accent}40`, borderRadius: 10, padding: "8px 14px" }}>
+                <div style={{ color: C.accentLight, fontSize: 12, fontWeight: 700 }}>#{tag}</div>
+                <div style={{ color: C.muted, fontSize: 11, marginTop: 2 }}>{tg.filter(t => t.status === "done").length}/{tg.length} done</div>
+              </div>
+            ); })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── EditModal ─────────────────────────────────────────────────────────────────
+function EditModal({ task, tasks, onSave, onClose }) {
+  const [form, setForm] = useState({ ...task });
+  const [tagIn, setTagIn] = useState("");
+  const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000a", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100 }} onClick={e => e.target === e.currentTarget && onClose()}>
+      <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 20, padding: 28, width: 480, maxWidth: "90vw", maxHeight: "90vh", overflowY: "auto" }}>
+        <div style={{ color: C.text, fontWeight: 700, fontSize: 16, marginBottom: 20 }}>Редактировать задачу</div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={{ display: "block", color: C.muted, fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 6 }}>Название</label>
+          <input value={form.title} onChange={e => set("title", e.target.value)} style={inputSt} />
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 14 }}>
+          {[
+            { label: "Категория", el: <select value={form.category} onChange={e => set("category", e.target.value)} style={inputSt}><option value="work">Рабочая</option><option value="personal">Личная</option></select> },
+            { label: "Статус", el: <select value={form.status} onChange={e => set("status", e.target.value)} style={inputSt}>{STATUS_COLS.map(s => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}</select> },
+            { label: "Приоритет", el: <select value={form.priority} onChange={e => set("priority", e.target.value)} style={inputSt}><option value="low">Низкий</option><option value="medium">Средний</option><option value="high">Высокий</option></select> },
+            { label: "Срок", el: <input type="date" value={form.dueDate || ""} onChange={e => set("dueDate", e.target.value || null)} style={inputSt} /> },
+          ].map(f => <div key={f.label}><label style={{ display: "block", color: C.muted, fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 6 }}>{f.label}</label>{f.el}</div>)}
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={{ display: "block", color: C.muted, fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 6 }}>Родительская задача</label>
+          <select value={form.parentId || ""} onChange={e => set("parentId", e.target.value || null)} style={inputSt}>
+            <option value="">— нет —</option>
+            {tasks.filter(t => t.id !== task.id && !t.parentId).map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+          </select>
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={{ display: "block", color: C.muted, fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 6 }}>Теги</label>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>{form.tags.map(t => <Tag key={t} label={t} onRemove={() => set("tags", form.tags.filter(x => x !== t))} />)}</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input value={tagIn} onChange={e => setTagIn(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && tagIn.trim()) { set("tags", [...form.tags, tagIn.trim()]); setTagIn(""); } }} placeholder="Новый тег + Enter" style={{ ...inputSt, flex: 1 }} />
+            <button onClick={() => { if (tagIn.trim()) { set("tags", [...form.tags, tagIn.trim()]); setTagIn(""); } }} style={{ ...primBtn, padding: "8px 14px" }}>+</button>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 10, marginTop: 20, justifyContent: "flex-end" }}>
+          <button onClick={onClose} style={ghostBtn}>Отмена</button>
+          <button onClick={() => onSave(form)} style={primBtn}>Сохранить</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+function App() {
+  const [tasks, setTasks] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [view, setView] = useState("kanban");
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(true);
+  const [groupLoading, setGroupLoading] = useState(false);
+  const [editTask, setEditTask] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [dbError, setDbError] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [gAuthed, setGAuthed] = useState(false);
+  const [gClient, setGClient] = useState(null);
+
+  const flash = m => { setMsg(m); setTimeout(() => setMsg(""), 3500); };
+
+  // init Google auth client
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (window.google && window.google.accounts) {
+        clearInterval(interval);
+        const client = initGoogleAuth(() => setGAuthed(true));
+        setGClient(client);
+      }
+    }, 300);
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    Promise.all([dbLoadTasks(), dbLoadGroups()])
+      .then(([t, g]) => { setTasks(t); setGroups(g); })
+      .catch(() => setDbError(true))
+      .finally(() => setSyncing(false));
+  }, []);
+
+  const handleGoogleAuth = () => {
+    if (gClient) gClient.requestAccessToken();
+  };
+
+  const addTask = useCallback(async text => {
+    if (!text.trim()) return;
+    setLoading(true);
+    try {
+      const parsed = await parseTask(text, tasks);
+      const task = { id: uid(), createdAt: today(), ...parsed };
+      await dbUpsertTask(task);
+      setTasks(p => [task, ...p]);
+      flash("✓ Задача добавлена");
+    } catch { flash("⚠️ Ошибка при сохранении"); }
+    setLoading(false);
+    setInput("");
+  }, [tasks]);
+
+  const handleStatus = async (id, status) => {
+    const updated = tasks.map(t => t.id === id ? { ...t, status } : t);
+    setTasks(updated);
+    await dbUpsertTask(updated.find(t => t.id === id));
+  };
+
+  const handleDelete = async id => {
+    const ids = tasks.filter(t => t.id === id || t.parentId === id).map(t => t.id);
+    setTasks(p => p.filter(t => !ids.includes(t.id)));
+    await Promise.all(ids.map(dbDeleteTask));
+  };
+
+  const handleSaveEdit = async upd => {
+    setTasks(p => p.map(t => t.id === upd.id ? upd : t));
+    await dbUpsertTask(upd);
+    setEditTask(null); flash("✓ Сохранено");
+  };
+
+  const handleGroups = async () => {
+    setGroupLoading(true);
+    const sg = await suggestGroups(tasks);
+    setGroups(sg); await dbSaveGroups(sg);
+    flash(`✓ Создано ${sg.length} умных групп`);
+    setGroupLoading(false); setView("groups");
+  };
+
+  const viewProps = { tasks, onEdit: setEditTask, onDelete: handleDelete, onStatusChange: handleStatus, gAuthed, onAuthNeeded: handleGoogleAuth, onFlash: flash };
+
+  const VIEWS = [
+    { id: "kanban", label: "Канбан", hint: "Колонки To Do / In Progress / Done" },
+    { id: "hierarchy", label: "Иерархия", hint: "Задачи с подзадачами" },
+    { id: "tags", label: "По тегам", hint: "Группировка по тегам" },
+    { id: "groups", label: "Группы", hint: "Умные группы от AI" },
+    { id: "progress", label: "Прогресс", hint: "Статистика выполнения" },
+  ];
+  const total = tasks.length, done = tasks.filter(t => t.status === "done").length;
+
+  return (
+    <div style={{ minHeight: "100vh", background: C.bg, color: C.text }}>
+      {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
+
+      <div style={{ borderBottom: `1px solid ${C.border}`, padding: "16px 24px", display: "flex", alignItems: "center", gap: 12, position: "sticky", top: 0, background: C.bg, zIndex: 50 }}>
+        <div style={{ flexShrink: 0 }}>
+          <div style={{ fontWeight: 800, fontSize: 20, letterSpacing: "-0.02em" }}>TaskFlow <span style={{ color: C.accent }}>✦</span></div>
+          <div style={{ color: C.muted, fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+            <span style={{ width: 6, height: 6, borderRadius: "50%", background: syncing ? C.amber : dbError ? C.red : C.green, display: "inline-block" }} />
+            {syncing ? "загрузка..." : dbError ? "ошибка БД" : `${done}/${total} · облако`}
+          </div>
+        </div>
+
+        <div style={{ flex: 1, display: "flex", justifyContent: "center" }}>
+          <div style={{ display: "flex", background: C.surface, borderRadius: 12, padding: 4, gap: 2, border: `1px solid ${C.border}` }}>
+            {VIEWS.map(v => <button key={v.id} onClick={() => setView(v.id)} title={v.hint} style={{ padding: "7px 14px", borderRadius: 9, border: "none", cursor: "pointer", fontWeight: 600, fontSize: 12, background: view === v.id ? C.accent : "transparent", color: view === v.id ? "#fff" : C.muted, transition: "all .15s" }}>{v.label}</button>)}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
+          {/* Google Calendar button */}
+          <button onClick={handleGoogleAuth} title={gAuthed ? "Google Календарь подключён" : "Подключить Google Календарь"} style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 12px", borderRadius: 10, border: `1px solid ${gAuthed ? C.green + "60" : C.border}`, background: gAuthed ? C.green + "15" : "transparent", color: gAuthed ? C.green : C.muted, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+            <span style={{ fontSize: 15 }}>📅</span>
+            {gAuthed ? "Calendar ✓" : "Google Календарь"}
+          </button>
+
+          {tasks.length > 1 && (
+            <button onClick={handleGroups} disabled={groupLoading} style={{ ...ghostBtn, fontSize: 12, padding: "8px 12px", opacity: groupLoading ? 0.5 : 1 }}>
+              {groupLoading ? "AI..." : "🤖 Группы"}
+            </button>
+          )}
+          <button onClick={() => setShowHelp(true)} title="Инструкция" style={{ ...ghostBtn, padding: "8px 12px", fontSize: 15 }}>?</button>
+        </div>
+      </div>
+
+      <div style={{ maxWidth: 960, margin: "0 auto", padding: "24px 20px" }}>
+        {msg && <div style={{ background: C.accentDim, border: `1px solid ${C.accent}50`, borderRadius: 10, padding: "10px 16px", marginBottom: 16, color: C.accentLight, fontSize: 13, fontWeight: 600 }}>{msg}</div>}
+        {dbError && <div style={{ background: "#f8717120", border: `1px solid ${C.red}50`, borderRadius: 10, padding: "12px 16px", marginBottom: 16, color: C.red, fontSize: 13 }}>⚠️ Не удалось подключиться к Supabase.</div>}
+
+        {!gAuthed && (
+          <div style={{ background: "#4285F415", border: `1px solid #4285F430`, borderRadius: 12, padding: "12px 16px", marginBottom: 16, display: "flex", alignItems: "center", gap: 12 }}>
+            <span style={{ fontSize: 20 }}>📅</span>
+            <div style={{ flex: 1 }}>
+              <div style={{ color: C.text, fontSize: 13, fontWeight: 600 }}>Подключи Google Календарь</div>
+              <div style={{ color: C.muted, fontSize: 12 }}>Нажми кнопку вверху — и сможешь добавлять задачи в календарь одним кликом</div>
+            </div>
+            <button onClick={handleGoogleAuth} style={{ ...primBtn, background: "#4285F4", fontSize: 13, padding: "8px 16px", whiteSpace: "nowrap" }}>Подключить</button>
+          </div>
+        )}
+
+        <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 16, padding: 20, marginBottom: 24 }}>
+          <div style={{ color: C.muted, fontSize: 12, marginBottom: 10 }}>Напиши задачу свободным текстом — Claude разберёт остальное</div>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === "Enter" && addTask(input)} placeholder="Например: «Встреча с клиентом в пятницу» или «Срочно сдать отчёт»" style={{ ...inputSt, flex: 1, fontSize: 14, border: "none", background: "transparent", padding: "8px 0" }} />
+            <button onClick={() => addTask(input)} disabled={loading || !input.trim()} style={{ ...primBtn, opacity: loading || !input.trim() ? 0.5 : 1, minWidth: 110, whiteSpace: "nowrap" }}>{loading ? "AI думает..." : "Добавить →"}</button>
+          </div>
+        </div>
+
+        {view === "kanban" && <KanbanView {...viewProps} />}
+        {view === "hierarchy" && <HierarchyView {...viewProps} />}
+        {view === "tags" && <TagView {...viewProps} />}
+        {view === "groups" && <GroupView {...viewProps} groups={groups} />}
+        {view === "progress" && <ProgressView tasks={tasks} />}
+      </div>
+
+      {editTask && <EditModal task={editTask} tasks={tasks} onSave={handleSaveEdit} onClose={() => setEditTask(null)} />}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
